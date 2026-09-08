@@ -25,6 +25,7 @@
   "process_attendance_after",
   "last_sync_of_checkin",
   "auto_update_last_sync",
+  "custom_create_absent_attendance_same_day",
   "grace_period_settings_auto_attendance_section",
   "enable_late_entry_marking",
   "late_entry_grace_period",
@@ -194,6 +195,13 @@
    "fieldname": "auto_update_last_sync",
    "fieldtype": "Check",
    "label": "Automatically update Last Sync of Checkin"
+  },
+  {
+   "default": "0",
+   "description": "If enabled, Absent Attendance will be created on the same day as the shift.",
+   "fieldname": "custom_create_absent_attendance_same_day",
+   "fieldtype": "Check",
+   "label": "Create Absent Attendance Same Day"
   },
   {
    "fieldname": "overtime_section",

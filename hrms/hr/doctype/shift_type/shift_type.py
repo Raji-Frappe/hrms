@@ -358,14 +358,27 @@ class ShiftType(Document):
 		start_date = max(getdate(self.process_attendance_after), date_of_joining)
 		end_date = None
 
-		shift_details = get_shift_details(self.name, get_datetime(self.last_sync_of_checkin))
+		shift_details = get_shift_details(
+			self.name, get_datetime(self.last_sync_of_checkin)
+		)
 		last_shift_time = (
-			shift_details.actual_end if shift_details else get_datetime(self.last_sync_of_checkin)
+			shift_details.actual_end
+			if shift_details
+			else get_datetime(self.last_sync_of_checkin)
 		)
 
-		# check if shift is found for 1 day before the last sync of checkin
-		# absentees are auto-marked 1 day after the shift to wait for any manual attendance records
-		prev_shift = get_employee_shift(employee, last_shift_time - timedelta(days=1), True, "reverse")
+		# By default, absentees are auto-marked 1 day after the shift
+		# to wait for any manual attendance records.
+		# When same-day attendance is enabled, process the current shift date.
+		shift_check_time = last_shift_time
+
+		if not cint(self.custom_create_absent_attendance_same_day):
+			shift_check_time = last_shift_time - timedelta(days=1)
+
+		prev_shift = get_employee_shift(
+			employee, shift_check_time, True, "reverse"
+		)
+
 		if prev_shift and prev_shift.shift_type.name == self.name:
 			end_date = (
 				min(prev_shift.start_datetime.date(), relieving_date)
