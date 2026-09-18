@@ -22,7 +22,7 @@ from frappe.utils import (
 )
 
 from erpnext.buying.doctype.supplier_scorecard.supplier_scorecard import daterange
-from erpnext.setup.doctype.employee.employee import get_holiday_list_for_employee, is_holiday
+from erpnext.setup.doctype.employee.employee import get_holiday_list_for_employee
 
 import hrms
 from hrms.api import get_current_employee_info
@@ -68,38 +68,6 @@ from frappe.model.document import Document
 
 
 class LeaveApplication(Document, PWANotificationsMixin):
-	# begin: auto-generated types
-	# This code is auto-generated. Do not modify anything in this block.
-
-	from typing import TYPE_CHECKING
-
-	if TYPE_CHECKING:
-		from frappe.types import DF
-
-		amended_from: DF.Link | None
-		color: DF.Color | None
-		company: DF.Link
-		department: DF.Link | None
-		description: DF.SmallText | None
-		employee: DF.Link
-		employee_name: DF.Data | None
-		follow_via_email: DF.Check
-		from_date: DF.Date
-		half_day: DF.Check
-		half_day_date: DF.Date | None
-		leave_approver: DF.Link | None
-		leave_approver_name: DF.Data | None
-		leave_balance: DF.Float
-		leave_type: DF.Link
-		letter_head: DF.Link | None
-		naming_series: DF.Literal["HR-LAP-.YYYY.-"]
-		posting_date: DF.Date
-		salary_slip: DF.Link | None
-		status: DF.Literal["Open", "Approved", "Rejected", "Cancelled"]
-		to_date: DF.Date
-		total_leave_days: DF.Float
-	# end: auto-generated types
-
 	def get_feed(self):
 		return _("{0}: From {0} of type {1}").format(self.employee_name, self.leave_type)
 
@@ -185,6 +153,10 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		hrms.refetch_resource("hrms:my_leaves", employee_user)
 		hrms.refetch_resource("hrms:team_leaves")
 
+	def get_custom_half_day_dates_list(self) -> set:
+		"""Returns a set of getdate() half day dates from the custom_half_day_dates child table"""
+		return {getdate(d.half_day_date) for d in (self.custom_half_day_dates or [])}
+
 	def validate_applicable_after(self):
 		if self.leave_type:
 			leave_type = frappe.get_doc("Leave Type", self.leave_type)
@@ -225,7 +197,16 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		if self.from_date and self.to_date and (getdate(self.to_date) < getdate(self.from_date)):
 			frappe.throw(_("To date cannot be before from date"))
 
-		self.validate_half_day_date()
+		if self.half_day and self.custom_half_day_dates:
+			for d in self.custom_half_day_dates:
+				if getdate(d.half_day_date) < getdate(self.from_date) or getdate(d.half_day_date) > getdate(
+					self.to_date
+				):
+					frappe.throw(
+						_("Half Day Date {0} should be between From Date and To Date").format(
+							formatdate(d.half_day_date)
+						)
+					)
 
 		if not is_lwp(self.leave_type):
 			self.validate_dates_across_allocation()
@@ -313,6 +294,8 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		if not frappe.db.get_value("Leave Type", self.leave_type, "include_holiday"):
 			holiday_dates = get_holiday_dates_for_employee(self.employee, self.from_date, self.to_date)
 
+		custom_half_day_dates = self.get_custom_half_day_dates_list()
+
 		for dt in daterange(getdate(self.from_date), getdate(self.to_date)):
 			date = dt.strftime("%Y-%m-%d")
 			# check for existing attenadnce absent or if half day with half day status absent,
@@ -336,13 +319,10 @@ class LeaveApplication(Document, PWANotificationsMixin):
 					frappe.delete_doc("Attendance", attendance_name, force=1)
 				continue
 
-			self.create_or_update_attendance(attendance_name, date)
+			status = "Half Day" if dt in custom_half_day_dates else "On Leave"
+			self.create_or_update_attendance(attendance_name, date, status)
 
-	def create_or_update_attendance(self, attendance_name, date):
-		status = (
-			"Half Day" if self.half_day_date and getdate(date) == getdate(self.half_day_date) else "On Leave"
-		)
-
+	def create_or_update_attendance(self, attendance_name, date, status):
 		if attendance_name:
 			# update existing attendance, change absent to on leave or half day
 			doc = frappe.get_doc("Attendance", attendance_name)
@@ -449,7 +429,7 @@ class LeaveApplication(Document, PWANotificationsMixin):
 				self.from_date,
 				self.to_date,
 				self.half_day,
-				self.half_day_date,
+				list(self.get_custom_half_day_dates_list()),
 			)
 
 			if self.total_leave_days <= 0:
@@ -517,7 +497,6 @@ class LeaveApplication(Document, PWANotificationsMixin):
 				LeaveApplication.to_date,
 				LeaveApplication.total_leave_days,
 				LeaveApplication.half_day,
-				LeaveApplication.half_day_date,
 			)
 			.where(
 				(LeaveApplication.employee == self.employee)
@@ -529,19 +508,31 @@ class LeaveApplication(Document, PWANotificationsMixin):
 			)
 		).run(as_dict=1)
 
+		self_custom_half_day_dates = self.get_custom_half_day_dates_list()
+
 		for d in overlapping_applications:
-			if (
-				cint(self.half_day) == 1
-				and cint(d.half_day) == 1
-				and getdate(self.half_day_date) == getdate(d.half_day_date)
-				and (
+			if cint(self.half_day) == 1 and cint(d.half_day) == 1:
+				other_custom_half_day_dates = {
+					getdate(x)
+					for x in frappe.get_all(
+						"Leave Application Half Day", filters={"parent": d.name}, pluck="half_day_date"
+					)
+				}
+				common_dates = self_custom_half_day_dates & other_custom_half_day_dates
+
+				if common_dates and (
 					flt(self.total_leave_days) == 0.5
 					or getdate(self.from_date) == getdate(d.to_date)
 					or getdate(self.to_date) == getdate(d.from_date)
-				)
-			):
-				total_leaves_on_half_day = self.get_total_leaves_on_half_day()
-				if total_leaves_on_half_day >= 1:
+				):
+					total_leaves_on_half_day = self.get_total_leaves_on_half_day(common_dates)
+					if total_leaves_on_half_day >= 1:
+						self.throw_overlap_error(d)
+				elif not common_dates:
+					# both are half day applications but on different dates - no direct overlap on those dates,
+					# fall through to full overlap check below only if they don't share a half-day date
+					continue
+				else:
 					self.throw_overlap_error(d)
 			else:
 				self.throw_overlap_error(d)
@@ -553,17 +544,25 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		)
 		frappe.throw(msg, OverlapError)
 
-	def get_total_leaves_on_half_day(self):
+	def get_total_leaves_on_half_day(self, dates=None):
+		if dates is None:
+			dates = self.get_custom_half_day_dates_list()
+		if not dates:
+			return 0
+
 		LeaveApplication = frappe.qb.DocType("Leave Application")
+		LeaveApplicationHalfDay = frappe.qb.DocType("Leave Application Half Day")
 		leave_count_on_half_day_date = (
 			frappe.qb.from_(LeaveApplication)
+			.join(LeaveApplicationHalfDay)
+			.on(LeaveApplicationHalfDay.parent == LeaveApplication.name)
 			.select(Count(LeaveApplication.name))
 			.where(
 				(LeaveApplication.employee == self.employee)
 				& (LeaveApplication.docstatus < 2)
 				& (LeaveApplication.status.isin(["Open", "Approved"]))
 				& (LeaveApplication.half_day == 1)
-				& (LeaveApplication.half_day_date == self.half_day_date)
+				& (LeaveApplicationHalfDay.half_day_date.isin(list(dates)))
 				& (LeaveApplication.name != self.name)
 			)
 		).run()[0][0]
@@ -637,7 +636,12 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		last_to_date = _get_last_to_date(self.to_date)
 
 		total_consecutive_leaves = get_number_of_leave_days(
-			self.employee, self.leave_type, first_from_date, last_to_date
+			self.employee,
+			self.leave_type,
+			first_from_date,
+			last_to_date,
+			self.half_day,
+			list(self.get_custom_half_day_dates_list()),
 		)
 
 		return frappe._dict(
@@ -698,11 +702,8 @@ class LeaveApplication(Document, PWANotificationsMixin):
 			day = add_days(day, 1)
 
 	def set_half_day_date(self):
-		if self.from_date == self.to_date and self.half_day == 1:
-			self.half_day_date = self.from_date
-
-		if self.half_day == 0:
-			self.half_day_date = None
+		# half_day flag is now driven by presence of rows in the custom_half_day_dates child table
+		self.half_day = 1 if self.custom_half_day_dates else 0
 
 	def notify_employee(self):
 		employee_email = get_employee_email(self.employee)
@@ -849,13 +850,15 @@ class LeaveApplication(Document, PWANotificationsMixin):
 			first_alloc_end = add_days(alloc_on_to_date.from_date, -1)
 			second_alloc_start = alloc_on_to_date.from_date
 
+		custom_half_day_dates = list(self.get_custom_half_day_dates_list())
+
 		leaves_in_first_alloc = get_number_of_leave_days(
 			self.employee,
 			self.leave_type,
 			self.from_date,
 			first_alloc_end,
 			self.half_day,
-			self.half_day_date,
+			custom_half_day_dates,
 		)
 		leaves_in_second_alloc = get_number_of_leave_days(
 			self.employee,
@@ -863,7 +866,7 @@ class LeaveApplication(Document, PWANotificationsMixin):
 			second_alloc_start,
 			self.to_date,
 			self.half_day,
-			self.half_day_date,
+			custom_half_day_dates,
 		)
 
 		args = dict(
@@ -887,8 +890,10 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		"""Splits leave application into two ledger entries to consider expiry of allocation"""
 		raise_exception = False if frappe.flags.in_patch else True
 
+		custom_half_day_dates = list(self.get_custom_half_day_dates_list())
+
 		leaves = get_number_of_leave_days(
-			self.employee, self.leave_type, self.from_date, expiry_date, self.half_day, self.half_day_date
+			self.employee, self.leave_type, self.from_date, expiry_date, self.half_day, custom_half_day_dates
 		)
 
 		if leaves:
@@ -905,7 +910,7 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		if getdate(expiry_date) != getdate(self.to_date):
 			start_date = add_days(expiry_date, 1)
 			leaves = get_number_of_leave_days(
-				self.employee, self.leave_type, start_date, self.to_date, self.half_day, self.half_day_date
+				self.employee, self.leave_type, start_date, self.to_date, self.half_day, custom_half_day_dates
 			)
 
 			if leaves:
@@ -945,17 +950,6 @@ class LeaveApplication(Document, PWANotificationsMixin):
 			frappe.db.get_single_value("HR Settings", "prevent_self_leave_approval"),
 		)
 
-	@frappe.whitelist()
-	def validate_half_day_date(self) -> bool:
-		if not self.half_day:
-			return
-
-		if is_holiday(employee=self.employee, date=self.half_day_date):
-			frappe.throw(_("Half Day Date cannot be a holiday"))
-
-		if not (getdate(self.from_date) <= getdate(self.half_day_date) <= getdate(self.to_date)):
-			frappe.throw(_("Half Day Date should be between From Date and To Date"))
-
 
 def get_allocation_expiry_for_cf_leaves(
 	employee: str, leave_type: str, to_date: datetime.date, from_date: datetime.date
@@ -980,50 +974,32 @@ def get_allocation_expiry_for_cf_leaves(
 
 
 @frappe.whitelist()
-def get_leave_metrics_and_details(
-	employee: str,
-	leave_type: str,
-	from_date: datetime.date,
-	to_date: datetime.date,
-	half_day: int | str | None = None,
-	half_day_date: datetime.date | str | None = None,
-) -> dict:
-	frappe.has_permission("Employee", "read", employee, throw=True)
-	number_of_leave_days = get_number_of_leave_days(
-		employee, leave_type, from_date, to_date, half_day, half_day_date
-	)
-
-	details = get_leave_details(employee, from_date)
-
-	return {
-		"number_of_leave_days": number_of_leave_days,
-		"leave_allocation": details["leave_allocation"],
-	}
-
-
-@frappe.whitelist()
 def get_number_of_leave_days(
 	employee: str,
 	leave_type: str,
 	from_date: datetime.date,
 	to_date: datetime.date,
 	half_day: int | str | None = None,
-	half_day_date: datetime.date | str | None = None,
+	custom_half_day_dates: list | str | None = None,
 	holiday_list: str | None = None,
 ) -> float:
-	"""Returns number of leave days between 2 dates after considering half day and holidays
+	"""Returns number of leave days between 2 dates after considering half day(s) and holidays
 	(Based on the include_holiday setting in Leave Type)"""
-	validate_leave_access(employee)
 	number_of_days = date_diff(to_date, from_date) + 1
 
-	if cint(half_day) == 1:
-		is_valid_half_day = (
-			half_day_date
-			and getdate(from_date) <= getdate(half_day_date) <= getdate(to_date)
-			and not is_holiday(employee=employee, date=half_day_date)
-		)
-		if is_valid_half_day:
-			number_of_days -= 0.5
+	if cint(half_day) == 1 and custom_half_day_dates:
+		if isinstance(custom_half_day_dates, str):
+			import json
+
+			try:
+				custom_half_day_dates = json.loads(custom_half_day_dates)
+			except ValueError:
+				custom_half_day_dates = [custom_half_day_dates]
+
+		valid_half_days = [
+			d for d in custom_half_day_dates if getdate(from_date) <= getdate(d) <= getdate(to_date)
+		]
+		number_of_days -= 0.5 * len(valid_half_days)
 
 	if not frappe.db.get_value("Leave Type", leave_type, "include_holiday"):
 		number_of_days = flt(number_of_days) - flt(get_holidays(employee, from_date, to_date))
@@ -1336,12 +1312,14 @@ def get_leaves_for_period(
 				leave_entry.to_date = to_date
 
 			half_day = 0
-			half_day_date = None
-			# fetch half day date for leaves with half days
+			custom_half_day_dates = []
+			# fetch half day date(s) for leaves with half days
 			if leave_entry.leaves % 1:
 				half_day = 1
-				half_day_date = frappe.db.get_value(
-					"Leave Application", leave_entry.transaction_name, "half_day_date"
+				custom_half_day_dates = frappe.get_all(
+					"Leave Application Half Day",
+					filters={"parent": leave_entry.transaction_name},
+					pluck="half_day_date",
 				)
 
 			leave_days += (
@@ -1351,7 +1329,7 @@ def get_leaves_for_period(
 					leave_entry.from_date,
 					leave_entry.to_date,
 					half_day,
-					half_day_date,
+					custom_half_day_dates,
 					holiday_list=leave_entry.holiday_list,
 				)
 				* -1

@@ -38,12 +38,7 @@ frappe.ui.form.on("Leave Application", {
 	},
 
 	validate: function (frm) {
-		if (frm.doc.from_date === frm.doc.to_date && cint(frm.doc.half_day)) {
-			frm.doc.half_day_date = frm.doc.from_date;
-		} else if (frm.doc.half_day === 0) {
-			frm.doc.half_day_date = "";
-		}
-		frm.toggle_reqd("half_day_date", cint(frm.doc.half_day));
+		frm.toggle_reqd("custom_half_day_dates", cint(frm.doc.half_day));
 	},
 
 	make_dashboard: function (frm) {
@@ -94,6 +89,10 @@ frappe.ui.form.on("Leave Application", {
 			frm.trigger("calculate_total_days");
 		}
 
+		// old single half_day_date field is no longer used, custom_half_day_dates child table replaces it
+		frm.set_df_property("half_day_date", "hidden", 1);
+		frm.toggle_reqd("custom_half_day_dates", cint(frm.doc.half_day));
+
 		frm.set_intro("");
 		if (frm.doc.__islocal && !in_list(frappe.user_roles, "Employee")) {
 			frm.set_intro(__("Fill the form and save it"));
@@ -141,14 +140,10 @@ frappe.ui.form.on("Leave Application", {
 	},
 
 	half_day: function (frm) {
-		if (frm.doc.half_day) {
-			if (frm.doc.from_date == frm.doc.to_date) {
-				frm.set_value("half_day_date", frm.doc.from_date);
-			} else {
-				frm.trigger("half_day_datepicker");
-			}
-		} else {
-			frm.set_value("half_day_date", "");
+		frm.toggle_reqd("custom_half_day_dates", cint(frm.doc.half_day));
+		if (!frm.doc.half_day) {
+			frm.clear_table("custom_half_day_dates");
+			frm.refresh_field("custom_half_day_dates");
 		}
 		frm.trigger("calculate_total_days");
 	},
@@ -156,19 +151,16 @@ frappe.ui.form.on("Leave Application", {
 	from_date: function (frm) {
 		frm.events.validate_from_to_date(frm, "from_date");
 		frm.trigger("make_dashboard");
-		frm.trigger("half_day_datepicker");
 		frm.trigger("calculate_total_days");
 	},
 
 	to_date: function (frm) {
 		frm.events.validate_from_to_date(frm, "to_date");
 		frm.trigger("make_dashboard");
-		frm.trigger("half_day_datepicker");
 		frm.trigger("calculate_total_days");
 	},
 
-	half_day_date(frm) {
-		frm.trigger("validate_half_day_date");
+	custom_half_day_dates: function (frm) {
 		frm.trigger("calculate_total_days");
 	},
 
@@ -190,17 +182,6 @@ frappe.ui.form.on("Leave Application", {
 				indicator: "blue",
 			});
 		}
-	},
-
-	half_day_datepicker: function (frm) {
-		frm.set_value("half_day_date", "");
-		if (!(frm.doc.half_day && frm.doc.from_date && frm.doc.to_date)) return;
-
-		const half_day_datepicker = frm.fields_dict.half_day_date.datepicker;
-		half_day_datepicker.update({
-			minDate: frappe.datetime.str_to_obj(frm.doc.from_date),
-			maxDate: frappe.datetime.str_to_obj(frm.doc.to_date),
-		});
 	},
 
 	get_leave_balance: function (frm) {
@@ -230,22 +211,13 @@ frappe.ui.form.on("Leave Application", {
 			});
 		}
 	},
-	validate_half_day_date: function (frm) {
-		if (!frm.doc.half_day_date) {
-			return;
-		}
 
-		return frm
-			.call("validate_half_day_date")
-			.then(() => {
-				frm.trigger("calculate_total_days");
-			})
-			.catch(() => {
-				frm.set_value("half_day_date", "");
-			});
-	},
 	calculate_total_days: function (frm) {
 		if (frm.doc.from_date && frm.doc.to_date && frm.doc.employee && frm.doc.leave_type) {
+			let custom_half_day_dates = (frm.doc.custom_half_day_dates || [])
+				.map((d) => d.half_day_date)
+				.filter(Boolean);
+
 			// server call is done to include holidays in leave days calculations
 			return frappe.call({
 				method: "hrms.hr.doctype.leave_application.leave_application.get_number_of_leave_days",
@@ -255,10 +227,10 @@ frappe.ui.form.on("Leave Application", {
 					from_date: frm.doc.from_date,
 					to_date: frm.doc.to_date,
 					half_day: frm.doc.half_day,
-					half_day_date: frm.doc.half_day_date,
+					custom_half_day_dates: custom_half_day_dates,
 				},
 				callback: function (r) {
-					if (r && r.message) {
+					if (r && r.message !== undefined) {
 						frm.set_value("total_leave_days", r.message);
 						frm.trigger("get_leave_balance");
 					}
@@ -311,6 +283,38 @@ frappe.ui.form.on("Leave Application", {
 	},
 });
 
+frappe.ui.form.on("Leave Application Half Day", {
+	half_day_date: function (frm, cdt, cdn) {
+		let row = locals[cdt][cdn];
+		if (!row.half_day_date) return;
+
+		if (frm.doc.from_date && frm.doc.to_date) {
+			if (row.half_day_date < frm.doc.from_date || row.half_day_date > frm.doc.to_date) {
+				frappe.msgprint(
+					__("Half Day Date {0} should be between From Date and To Date", [row.half_day_date]),
+				);
+				frappe.model.set_value(cdt, cdn, "half_day_date", "");
+				return;
+			}
+		}
+
+		let duplicate = (frm.doc.custom_half_day_dates || []).filter(
+			(d) => d.half_day_date === row.half_day_date && d.name !== row.name,
+		);
+		if (duplicate.length) {
+			frappe.msgprint(__("Half Day Date {0} already added", [row.half_day_date]));
+			frappe.model.set_value(cdt, cdn, "half_day_date", "");
+			return;
+		}
+
+		frm.trigger("custom_half_day_dates");
+	},
+
+	custom_half_day_dates_remove: function (frm) {
+		frm.trigger("custom_half_day_dates");
+	},
+});
+
 frappe.tour["Leave Application"] = [
 	{
 		fieldname: "employee",
@@ -337,7 +341,7 @@ frappe.tour["Leave Application"] = [
 	{
 		fieldname: "half_day",
 		title: "Half Day",
-		description: __("To apply for a Half Day check 'Half Day' and select the Half Day Date"),
+		description: __("To apply for a Half Day check 'Half Day' and select the Half Day Date(s)"),
 	},
 	{
 		fieldname: "leave_approver",
